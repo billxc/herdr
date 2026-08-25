@@ -92,6 +92,29 @@ For local builds or custom binaries, set `HERDR_REMOTE_BINARY` to a local file p
 HERDR_REMOTE_BINARY=target/release/herdr herdr --remote workbox
 ```
 
+## Raw TCP attach
+
+Herdr can expose the binary thin-client protocol on a loopback TCP port for an external tunnel such as dev tunnels. Stop any existing server for the session, then start it in the foreground with a listener:
+
+```bash
+herdr server stop
+herdr server --listen-tcp 127.0.0.1:9000
+```
+
+Attach a thin client directly to that endpoint:
+
+```bash
+herdr --connect tcp://127.0.0.1:9000
+```
+
+The server rejects non-loopback listen addresses and non-loopback peers. Raw TCP has no Herdr authentication or encryption; keep it on localhost and expose it only through a trusted authenticated tunnel. The client and server must use compatible Herdr protocol versions. `--listen-tcp` is a server-start option, so restart the server with the same option after a stop, update, or live handoff.
+
+For a named session, select it when starting the server; each session needs its own port:
+
+```bash
+herdr --session agents server --listen-tcp 127.0.0.1:9001
+```
+
 ## Remote named sessions
 
 Use `--session` with `--remote` to attach to a named session on the remote host:

@@ -33,7 +33,7 @@ pub(crate) fn accept_pending_client_connections(
                 let server_event_tx = server_event_tx.clone();
                 std::thread::spawn(move || {
                     if let Err(err) = client_transport::handle_client_handshake(
-                        stream,
+                        stream.into(),
                         client_id,
                         &server_event_tx,
                         &should_quit,

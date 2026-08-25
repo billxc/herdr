@@ -93,11 +93,13 @@ mod selection;
 mod server;
 mod session;
 mod sound;
+mod tcp;
 mod terminal;
 mod terminal_effects;
 mod terminal_modes;
 mod terminal_notify;
 mod terminal_theme;
+mod transport;
 mod ui;
 mod update;
 mod workspace;
@@ -202,7 +204,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # previous_agent = ""     # optional, unset by default
 # next_agent = ""         # optional, unset by default
 # focus_agent = ""        # optional indexed binding, e.g. "prefix+alt+1..9"
-# remote_image_paste = "ctrl+v" # only active in herdr --remote; empty disables raw-key image paste
+# remote_image_paste = "ctrl+v" # active in --remote/--connect; empty disables raw-key image paste
 # new_tab = "prefix+c"
 # rename_tab = "prefix+shift+t"
 # previous_tab = "prefix+p"
@@ -550,8 +552,22 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    let (args, tcp_launch) = match tcp::extract_connect_args(&args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("run 'herdr --help' for usage");
+            std::process::exit(2);
+        }
+    };
+    if remote_launch.is_some() && tcp_launch.is_some() {
+        eprintln!("error: --remote and --connect cannot be used together");
+        eprintln!("run 'herdr --help' for usage");
+        std::process::exit(2);
+    }
 
-    if remote_launch.is_some()
+    let remote_default_launch = remote_launch.is_some() || tcp_launch.is_some();
+    if remote_default_launch
         && args.get(1).is_some()
         && !args.iter().any(|a| {
             matches!(
@@ -560,7 +576,7 @@ fn main() -> io::Result<()> {
             )
         })
     {
-        eprintln!("error: --remote can only be used with the default launch command");
+        eprintln!("error: --remote and --connect can only be used with the default launch command");
         eprintln!("run 'herdr --help' for usage");
         std::process::exit(2);
     }
@@ -586,7 +602,7 @@ fn main() -> io::Result<()> {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("server") {
-        return server::headless::run_server();
+        return server::headless::run_server(&args[2..]);
     }
 
     // Hidden client mode: connect to an existing server's client socket.
@@ -629,6 +645,8 @@ fn main() -> io::Result<()> {
         println!("Usage: herdr [options]");
         println!("       herdr --session <name> [options]");
         println!("       herdr --remote <ssh-target> [--session <name>]");
+        println!("       herdr --connect tcp://<host>:<port>");
+        println!("       herdr server --listen-tcp 127.0.0.1:<port>");
         println!("       herdr session attach <name>");
         println!("       herdr completion zsh");
         println!("       herdr update [--handoff]");
@@ -721,6 +739,7 @@ fn main() -> io::Result<()> {
         println!("  --no-session        Run monolithically (no server/client, escape hatch)");
         println!("  --session <name>    Use or create a named persistent session");
         println!("  --remote <target>   Attach through SSH to a remote Herdr server");
+        println!("  --connect <target>  Attach to a raw tcp://host:port client endpoint");
         println!("  --remote-keybindings <local|server>");
         println!("                      Keybindings for --remote app attach (default: local)");
         println!("  --handoff           Opt into live handoff for update or remote attach");
@@ -761,6 +780,7 @@ fn main() -> io::Result<()> {
         "--no-session",
         "--session",
         "--remote",
+        "--connect",
         "--remote-keybindings",
         "--version",
         "-V",
@@ -804,6 +824,13 @@ fn main() -> io::Result<()> {
         if let Err(err) = remote::run_remote(remote_launch) {
             eprintln!("error: {err}");
             remote::print_remote_error_hint(&err, &remote_target);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(tcp_launch) = tcp_launch {
+        if let Err(err) = client::run_tcp_client(tcp_launch.target) {
+            eprintln!("error: {err}");
             std::process::exit(1);
         }
         return Ok(());

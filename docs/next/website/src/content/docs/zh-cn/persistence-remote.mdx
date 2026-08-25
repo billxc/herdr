@@ -83,6 +83,29 @@ herdr --remote workbox --handoff
 HERDR_REMOTE_BINARY=target/release/herdr herdr --remote workbox
 ```
 
+## Raw TCP 连接
+
+Herdr 可以在 loopback TCP 端口上开放二进制瘦客户端协议,供 dev tunnels 等外部隧道转发。先停止该会话已有的服务器,再以前台方式启动 listener:
+
+```bash
+herdr server stop
+herdr server --listen-tcp 127.0.0.1:9000
+```
+
+让瘦客户端直接连接该 endpoint:
+
+```bash
+herdr --connect tcp://127.0.0.1:9000
+```
+
+服务器会拒绝非 loopback 的监听地址和 peer。Raw TCP 本身没有 Herdr authentication 或 encryption;请只监听 localhost,并仅通过可信且经过身份验证的隧道开放。客户端和服务器必须使用兼容的 Herdr protocol version。`--listen-tcp` 是服务器启动参数,因此服务器停止、更新或实时交接后,需要用相同参数重新启动。
+
+命名会话需要在启动服务器时选择,而且每个会话要使用不同端口:
+
+```bash
+herdr --session agents server --listen-tcp 127.0.0.1:9001
+```
+
 ## 远程命名会话
 
 用 `--session` 搭配 `--remote` 连接远程主机上的命名会话:

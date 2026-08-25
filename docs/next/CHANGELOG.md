@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Herdr servers can expose the raw thin-client protocol on a loopback TCP port with `herdr server --listen-tcp`, and clients can attach with `herdr --connect tcp://host:port` through an external trusted tunnel.
 - Custom themes can now define separate light and dark color overrides when automatic theme switching is enabled. (#837, thanks @aneym)
 
 ### Fixed

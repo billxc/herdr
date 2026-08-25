@@ -83,6 +83,29 @@ herdr --remote workbox --handoff
 HERDR_REMOTE_BINARY=target/release/herdr herdr --remote workbox
 ```
 
+## Raw TCP アタッチ
+
+Herdr は、dev tunnels などの外部トンネル向けに、バイナリシンクライアントプロトコルを loopback TCP ポートで公開できます。そのセッションで既存のサーバーを停止してから、listener を指定してフォアグラウンドで起動します:
+
+```bash
+herdr server stop
+herdr server --listen-tcp 127.0.0.1:9000
+```
+
+シンクライアントを endpoint に直接接続します:
+
+```bash
+herdr --connect tcp://127.0.0.1:9000
+```
+
+サーバーは loopback 以外の listen address と peer を拒否します。Raw TCP 自体には Herdr の authentication や encryption がありません。localhost 上だけで使い、信頼できる認証済みトンネルを通してのみ公開してください。クライアントとサーバーは互換性のある Herdr protocol version を使う必要があります。`--listen-tcp` はサーバー起動オプションなので、停止、更新、またはライブハンドオフの後は同じオプションでサーバーを再起動してください。
+
+名前付きセッションではサーバー起動時にセッションを選択し、セッションごとに異なるポートを使います:
+
+```bash
+herdr --session agents server --listen-tcp 127.0.0.1:9001
+```
+
 ## リモートの名前付きセッション
 
 リモートホスト上の名前付きセッションにアタッチするには、`--remote` と一緒に `--session` を使います:

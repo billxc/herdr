@@ -11,6 +11,7 @@ pub(super) fn command() -> Command {
         .arg(flag("no-session").help("Run monolithically without server/client session mode"))
         .arg(option("session", "NAME").help("Use or create a named persistent session"))
         .arg(option("remote", "TARGET").help("Attach through SSH to a remote Herdr server"))
+        .arg(option("connect", "ENDPOINT").help("Attach to a raw TCP client endpoint"))
         .arg(
             option("remote-keybindings", "MODE")
                 .value_parser(["local", "server"])
@@ -168,6 +169,7 @@ fn channel_command() -> Command {
 fn server_command() -> Command {
     Command::new("server")
         .about("Run or control the headless server")
+        .arg(option("listen-tcp", "ADDRESS").help("Listen for raw clients on localhost"))
         .subcommand(Command::new("stop").about("Stop the running server"))
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(

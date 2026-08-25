@@ -11,17 +11,15 @@ use std::sync::mpsc::{SendError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use interprocess::local_socket::traits::Stream as _;
-use interprocess::TryClone as _;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::ipc::LocalStream;
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, ClientInputEvent, ClientKeybindings,
     ClientLaunchMode, ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
     MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
+use crate::transport::ClientStream;
 
 /// Minimum accepted attached client size.
 ///
@@ -487,7 +485,7 @@ fn input_event_limit(events: &[ClientInputEvent]) -> InputEventLimit {
 
 #[cfg(windows)]
 fn set_client_recv_timeout(
-    stream: &LocalStream,
+    stream: &ClientStream,
     timeout: Option<Duration>,
     context: &'static str,
     client_id: u64,
@@ -504,7 +502,7 @@ fn set_client_recv_timeout(
 
 #[cfg(not(windows))]
 fn set_client_recv_timeout(
-    stream: &LocalStream,
+    stream: &ClientStream,
     timeout: Option<Duration>,
     _context: &'static str,
     _client_id: u64,
@@ -517,7 +515,7 @@ fn set_client_recv_timeout(
 /// Reads the `Hello` message, validates the version, sends `Welcome`,
 /// and then enters a read loop forwarding messages to the server event channel.
 pub(crate) fn handle_client_handshake(
-    mut stream: LocalStream,
+    mut stream: ClientStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
@@ -705,7 +703,7 @@ fn send_shutdown_to_unregistered_client(writer: &ClientWriter) {
 
 /// The client writer loop — prioritizes control messages over render frames.
 fn client_writer_loop(
-    mut stream: LocalStream,
+    mut stream: ClientStream,
     client_id: u64,
     writer_queue: Arc<ClientWriterQueue>,
     server_event_tx: mpsc::Sender<ServerEvent>,
@@ -728,7 +726,7 @@ fn client_writer_loop(
     debug!("client writer thread exiting");
 }
 
-fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
+fn write_framed_bytes(stream: &mut ClientStream, data: &[u8]) -> bool {
     if let Err(err) = stream.write_all(data) {
         debug!(err = %err, "client write failed, closing writer");
         return false;
@@ -742,7 +740,7 @@ fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
 
 /// The client read loop — reads messages from the client and forwards to the server event channel.
 fn client_read_loop(
-    mut stream: LocalStream,
+    mut stream: ClientStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
@@ -1016,12 +1014,12 @@ mod tests {
         }
     }
 
-    fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, TestSocketPath) {
+    fn local_stream_pair(name: &str) -> (ClientStream, ClientStream, TestSocketPath) {
         let path = unique_test_path(name);
         let _ = std::fs::remove_file(&path);
         let listener = crate::ipc::bind_local_listener(&path).unwrap();
-        let client = crate::ipc::connect_local_stream(&path).unwrap();
-        let server = listener.accept().unwrap();
+        let client = crate::ipc::connect_local_stream(&path).unwrap().into();
+        let server = listener.accept().unwrap().into();
         (client, server, TestSocketPath(path))
     }
 

@@ -1,7 +1,7 @@
 //! Wire protocol for herdr server/client communication.
 //!
 //! Defines the message types, framing, version negotiation, and safety
-//! constraints for the binary protocol over Unix domain sockets.
+//! constraints for the binary protocol over local IPC or raw TCP streams.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

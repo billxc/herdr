@@ -2,8 +2,8 @@
 //!
 //! The server:
 //! - Does not enter raw mode or read stdin
-//! - Creates and listens on both `herdr.sock` (existing JSON API) and
-//!   `herdr-client.sock` (new binary protocol)
+//! - Creates and listens on `herdr.sock` (JSON API), `herdr-client.sock`
+//!   (binary protocol), and an optional loopback TCP client endpoint
 //! - Initializes AppState and all PTYs from session restore or fresh state
 //! - Runs the main event loop (drain events, drain API requests, scheduled tasks)
 //! - Renders to a virtual ratatui Buffer in memory
@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -455,7 +456,7 @@ fn spawn_windows_client_accept_thread(
             let server_event_tx = server_event_tx.clone();
             std::thread::spawn(move || {
                 if let Err(err) = crate::server::client_transport::handle_client_handshake(
-                    stream,
+                    stream.into(),
                     client_id,
                     &server_event_tx,
                     &should_quit,
@@ -480,6 +481,7 @@ impl HeadlessServer {
         api_tx: Option<api::ApiRequestSender>,
         api_server: Option<api::ServerHandle>,
         should_quit: Arc<AtomicBool>,
+        tcp_listener: Option<TcpListener>,
     ) -> io::Result<Self> {
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
@@ -495,6 +497,13 @@ impl HeadlessServer {
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
+        if let Some(listener) = tcp_listener {
+            crate::server::tcp::spawn_accept_thread(
+                listener,
+                should_quit.clone(),
+                server_event_tx.clone(),
+            );
+        }
         #[cfg(windows)]
         spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
 
@@ -5047,22 +5056,43 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 // Entry point
 // ---------------------------------------------------------------------------
 
+fn parse_tcp_listen_arg(args: &[String]) -> io::Result<Option<SocketAddr>> {
+    match args {
+        [] => Ok(None),
+        [flag, value] if flag == "--listen-tcp" => {
+            crate::server::tcp::parse_loopback_address(value)
+                .map(Some)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+        }
+        [arg] if arg.starts_with("--listen-tcp=") => {
+            let value = arg.trim_start_matches("--listen-tcp=");
+            crate::server::tcp::parse_loopback_address(value)
+                .map(Some)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: herdr server [--listen-tcp 127.0.0.1:PORT]",
+        )),
+    }
+}
+
 /// Run the headless server. This is the entry point called from main.rs.
-pub fn run_server() -> io::Result<()> {
+pub fn run_server(args: &[String]) -> io::Result<()> {
     init_logging();
     crate::platform::raise_server_nofile_limit();
 
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(2).map(String::as_str) == Some("--handoff-import") {
+    if args.first().map(String::as_str) == Some("--handoff-import") {
         let socket_path = args
-            .get(3)
+            .get(1)
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff socket"))?;
         let token = args
-            .get(4)
+            .get(2)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff token"))?;
         return run_handoff_import_server(&socket_path, token);
     }
+    let tcp_listen = parse_tcp_listen_arg(args)?;
 
     let loaded_config = config::Config::load();
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5083,6 +5113,14 @@ pub fn run_server() -> io::Result<()> {
         }
         Err(err) => return Err(err),
     };
+
+    let tcp_listener = tcp_listen
+        .map(crate::server::tcp::bind_loopback_listener)
+        .transpose()?;
+    let tcp_listen_addr = tcp_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()?;
 
     let no_session = false; // Server always does session persistence.
 
@@ -5118,6 +5156,7 @@ pub fn run_server() -> io::Result<()> {
             Some(api_tx.clone()),
             Some(_api_server),
             should_quit,
+            tcp_listener,
         ) {
             Ok(server) => server,
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
@@ -5131,9 +5170,10 @@ pub fn run_server() -> io::Result<()> {
         info!(
             api_socket = %api::socket_path().display(),
             client_socket = %client_socket_path().display(),
+            ?tcp_listen_addr,
             "herdr server started"
         );
-        print_ready_message(&api::socket_path(), &client_socket_path());
+        print_ready_message(&api::socket_path(), &client_socket_path(), tcp_listen_addr);
         server.app.run_plugin_startup_hooks();
 
         server.run().await
@@ -5232,6 +5272,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             Some(api_tx.clone()),
             Some(api_server),
             should_quit,
+            None,
         )?;
         // Carried across before any client attaches, so the first title sent is
         // the override rather than the configured one it replaced.
@@ -5245,7 +5286,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
         }
         info!("handoff import server started");
-        print_ready_message(&api::socket_path(), &client_socket_path());
+        print_ready_message(&api::socket_path(), &client_socket_path(), None);
         server.app.run_plugin_startup_hooks();
         server.run().await
     });
@@ -5280,10 +5321,17 @@ fn run_handoff_import_server(_socket_path: &Path, _token: &str) -> io::Result<()
     Err(io::Error::other("live handoff is only supported on Unix"))
 }
 
-fn print_ready_message(api_socket: &Path, client_socket: &Path) {
+fn print_ready_message(
+    api_socket: &Path,
+    client_socket: &Path,
+    tcp_listen_addr: Option<SocketAddr>,
+) {
     eprintln!("herdr server running; you can use any herdr CLI command in another terminal.");
     eprintln!("api socket: {}", api_socket.display());
     eprintln!("client socket: {}", client_socket.display());
+    if let Some(address) = tcp_listen_addr {
+        eprintln!("TCP client listener: tcp://{address}");
+    }
     eprintln!(
         "logs: {}",
         crate::session::data_dir()

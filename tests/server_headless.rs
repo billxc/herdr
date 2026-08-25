@@ -4,6 +4,7 @@ mod support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,17 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
     panic!("socket did not appear at {}", path.display());
 }
 
+fn wait_for_tcp(address: SocketAddr, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpStream::connect(address).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("TCP listener did not accept connections at {address}");
+}
+
 fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -100,7 +112,23 @@ fn spawn_server(
     config_home: &Path,
     runtime_dir: &Path,
     api_socket_path: &Path,
+    client_socket_path: &Path,
+) -> SpawnedHerdr {
+    spawn_server_with_tcp(
+        config_home,
+        runtime_dir,
+        api_socket_path,
+        client_socket_path,
+        None,
+    )
+}
+
+fn spawn_server_with_tcp(
+    config_home: &Path,
+    runtime_dir: &Path,
+    api_socket_path: &Path,
     _client_socket_path: &Path,
+    tcp_listen: Option<SocketAddr>,
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
@@ -122,6 +150,10 @@ fn spawn_server(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     cmd.arg("server");
+    if let Some(address) = tcp_listen {
+        cmd.arg("--listen-tcp");
+        cmd.arg(address.to_string());
+    }
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
@@ -151,6 +183,22 @@ fn ping_socket(socket_path: &Path) -> String {
     response.trim().to_string()
 }
 
+trait HandshakeStream: Read + Write {
+    fn set_handshake_timeout(&self, timeout: Duration) -> std::io::Result<()>;
+}
+
+impl HandshakeStream for UnixStream {
+    fn set_handshake_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+impl HandshakeStream for TcpStream {
+    fn set_handshake_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
 /// Sends a Hello message over the client socket and reads the Welcome response.
 /// Uses bincode v2 wire format: [u32LE length][bincode payload]
 /// bincode v2 standard config uses VarintEncoding:
@@ -159,13 +207,13 @@ fn ping_socket(socket_path: &Path) -> String {
 ///   - Option discriminant is always a single byte (0=None, 1=Some)
 ///   - String: length (varint) + UTF-8 bytes
 fn client_handshake(
-    stream: &mut UnixStream,
+    stream: &mut impl HandshakeStream,
     version: u32,
     cols: u16,
     rows: u16,
 ) -> Result<(u32, Option<String>), String> {
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_handshake_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
 
     // Encode Hello message using bincode v2 varint format.
@@ -606,6 +654,42 @@ fn client_handshake_succeeds() {
         "handshake should not have an error: {:?}",
         error
     );
+
+    cleanup_spawned_herdr(spawned, base);
+}
+
+#[test]
+fn tcp_client_handshake_succeeds() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_address = reservation.local_addr().unwrap();
+    drop(reservation);
+
+    let spawned = spawn_server_with_tcp(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &client_socket,
+        Some(tcp_address),
+    );
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_tcp(tcp_address, Duration::from_secs(10));
+
+    let mut stream = TcpStream::connect(tcp_address).expect("should connect to TCP listener");
+    let (version, error) =
+        client_handshake(&mut stream, CURRENT_PROTOCOL, 80, 24).expect("handshake should succeed");
+
+    assert_eq!(version, CURRENT_PROTOCOL);
+    assert!(
+        error.is_none(),
+        "handshake should not have an error: {error:?}"
+    );
+    assert!(ping_socket(&api_socket).contains("pong"));
 
     cleanup_spawned_herdr(spawned, base);
 }

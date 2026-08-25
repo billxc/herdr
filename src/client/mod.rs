@@ -1,7 +1,7 @@
-//! Thin client mode — connects to the server's client socket.
+//! Thin client mode — connects to the server's client protocol endpoint.
 //!
 //! The client:
-//! - Connects to `herdr-client.sock`, sends Hello with terminal size and protocol version
+//! - Connects through local IPC or raw TCP, then sends Hello with terminal size and protocol version
 //! - Sets up the real terminal (raw mode, mouse capture, keyboard enhancements)
 //! - Receives Frame messages and blits them to the terminal (diff against last frame)
 //! - Reads stdin events (keystrokes, mouse, paste) and sends them as ClientMessage::Input
@@ -35,11 +35,8 @@ use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::event::{PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
 use crossterm::terminal::{DisableLineWrap, EnableLineWrap};
-use interprocess::local_socket::traits::Stream as _;
-use interprocess::TryClone as _;
 use tracing::{debug, info, warn};
 
-use crate::ipc::LocalStream;
 use crate::protocol::render_ansi;
 use crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD;
 use crate::protocol::{
@@ -48,6 +45,7 @@ use crate::protocol::{
     MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use crate::server::socket_paths::client_socket_path;
+use crate::transport::ClientStream;
 
 static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
@@ -307,7 +305,7 @@ impl std::fmt::Display for ClientError {
                 if let Ok(reattach_command) = std::env::var(crate::remote::REATTACH_COMMAND_ENV_VAR)
                 {
                     write!(f, "lost connection to remote Herdr: {err}")?;
-                    write!(f, "\nIf the remote server survived the SSH or network drop, its panes may still be running.")?;
+                    write!(f, "\nIf the remote server survived the transport or network drop, its panes may still be running.")?;
                     write!(f, "\nRun `{reattach_command}` to reattach")
                 } else {
                     write!(f, "lost connection to server: {err}")
@@ -783,7 +781,7 @@ fn requested_keybindings() -> ClientKeybindings {
 
 #[cfg(windows)]
 fn set_handshake_recv_timeout(
-    stream: &LocalStream,
+    stream: &ClientStream,
     timeout: Option<Duration>,
     context: &'static str,
 ) -> Result<(), ClientError> {
@@ -799,7 +797,7 @@ fn set_handshake_recv_timeout(
 
 #[cfg(not(windows))]
 fn set_handshake_recv_timeout(
-    stream: &LocalStream,
+    stream: &ClientStream,
     timeout: Option<Duration>,
     _context: &'static str,
 ) -> Result<(), ClientError> {
@@ -832,7 +830,7 @@ fn client_launch_mode(
 /// Sends Hello with the terminal size and protocol version, reads the Welcome
 /// response. Returns Ok(()) on success, or an error if the server rejects us.
 fn do_handshake(
-    stream: &mut LocalStream,
+    stream: &mut ClientStream,
     cols: u16,
     rows: u16,
     cell_width_px: u32,
@@ -922,12 +920,38 @@ enum ClientLoopEvent {
     Timer,
 }
 
+enum ClientEndpoint {
+    Local,
+    Tcp(String),
+}
+
+impl ClientEndpoint {
+    fn connect(&self) -> io::Result<ClientStream> {
+        match self {
+            Self::Local => crate::ipc::connect_local_stream(&client_socket_path()).map(Into::into),
+            Self::Tcp(target) => crate::tcp::connect(target).map(Into::into),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Local => client_socket_path().display().to_string(),
+            Self::Tcp(target) => format!("tcp://{target}"),
+        }
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+}
+
 /// Runs the thin client: connects to the server, performs the handshake,
 /// and enters the main event loop.
 ///
 /// This is the entry point called from `main.rs` when running in client mode.
 pub fn run_client() -> io::Result<()> {
     run_client_with_mode(
+        ClientEndpoint::Local,
         requested_render_encoding(),
         None,
         None,
@@ -935,10 +959,26 @@ pub fn run_client() -> io::Result<()> {
     )
 }
 
+pub fn run_tcp_client(target: String) -> io::Result<()> {
+    std::env::set_var(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR, "local");
+    std::env::set_var(
+        crate::remote::REATTACH_COMMAND_ENV_VAR,
+        format!("herdr --connect tcp://{target}"),
+    );
+    run_client_with_mode(
+        ClientEndpoint::Tcp(target),
+        RenderEncoding::TerminalAnsi,
+        None,
+        None,
+        "connecting to TCP server",
+    )
+}
+
 /// Runs a direct terminal attach client.
 #[cfg(unix)]
 pub fn run_terminal_attach(terminal_id: String, takeover: bool) -> io::Result<()> {
     run_client_with_mode(
+        ClientEndpoint::Local,
         RenderEncoding::TerminalAnsi,
         Some((terminal_id, takeover)),
         Some(AttachEscapeState::default()),
@@ -1016,7 +1056,7 @@ fn connect_terminal_session_stream(
     cols: u16,
     rows: u16,
     log_message: &'static str,
-) -> io::Result<LocalStream> {
+) -> io::Result<ClientStream> {
     init_logging();
 
     let socket_path = client_socket_path();
@@ -1024,7 +1064,7 @@ fn connect_terminal_session_stream(
     info!(path = %socket_path.display(), target = %target, cols, rows, "{log_message}");
 
     let mut stream = match crate::ipc::connect_local_stream(&socket_path) {
-        Ok(stream) => stream,
+        Ok(stream) => ClientStream::from(stream),
         Err(err) => {
             eprintln!("herdr: {}", ClientError::ConnectionFailed(err));
             std::process::exit(1);
@@ -1058,7 +1098,7 @@ fn connect_terminal_session_stream(
     Ok(stream)
 }
 
-fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
+fn write_terminal_session_output(mut stream: ClientStream) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     loop {
         match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
@@ -1215,6 +1255,7 @@ fn terminal_control_command_from_json(raw: &str) -> Result<ClientMessage, String
 }
 
 fn run_client_with_mode(
+    endpoint: ClientEndpoint,
     requested_encoding: RenderEncoding,
     attach_request: Option<(String, bool)>,
     attach_escape: Option<AttachEscapeState>,
@@ -1242,17 +1283,20 @@ fn run_client_with_mode(
         remote_image_paste_key,
     };
 
-    let socket_path = client_socket_path();
+    let endpoint_display = endpoint.display();
     crate::logging::startup("client");
-    info!(path = %socket_path.display(), "{log_message}");
+    info!(endpoint = %endpoint_display, "{log_message}");
 
     // Try to connect to the server.
-    let mut stream = match crate::ipc::connect_local_stream(&socket_path) {
-        Ok(s) => s,
+    let mut stream = match endpoint.connect() {
+        Ok(stream) => stream,
         Err(err) => {
             // Server unreachable — show clear error and exit.
-            let client_err = ClientError::ConnectionFailed(err);
-            eprintln!("herdr: {client_err}");
+            if endpoint.is_tcp() {
+                eprintln!("herdr: failed to connect to {endpoint_display}: {err}");
+            } else {
+                eprintln!("herdr: {}", ClientError::ConnectionFailed(err));
+            }
             std::process::exit(1);
         }
     };
@@ -1387,7 +1431,7 @@ fn run_client_with_mode(
 /// - server reader thread → reads ServerMessages and sends to main loop
 /// - main loop: coordinates input, output, and server communication
 async fn run_client_loop(
-    stream: LocalStream,
+    stream: ClientStream,
     cols: u16,
     rows: u16,
     initial_cell_width_px: u32,
@@ -1930,7 +1974,7 @@ async fn run_client_loop(
 /// Blocking thread that reads ServerMessages from the server and sends them
 /// to the main event loop.
 fn server_reader_thread(
-    mut stream: LocalStream,
+    mut stream: ClientStream,
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,
     max_frame_size: usize,
@@ -1983,12 +2027,12 @@ fn server_reader_thread(
 // ---------------------------------------------------------------------------
 
 /// Writes a message to the server stream (blocking).
-fn write_to_server(stream: &mut LocalStream, msg: &ClientMessage) -> io::Result<()> {
+fn write_to_server(stream: &mut ClientStream, msg: &ClientMessage) -> io::Result<()> {
     protocol::write_message(stream, msg).map_err(|e| io::Error::other(e.to_string()))
 }
 
 fn write_remote_image_to_server(
-    stream: &mut LocalStream,
+    stream: &mut ClientStream,
     image: crate::platform::ClipboardImage,
     source: &'static str,
 ) -> Result<(), ClientError> {
